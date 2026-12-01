@@ -1,9 +1,27 @@
 // ——— Дневник благодарности: логика приложения ———
-// Данные живут в телефоне (IndexedDB), сервер Supabase получает копии
-// фоном, когда есть сеть. Работает офлайн полностью.
+// Данные живут в телефоне (IndexedDB), облачная копия — Firestore.
+// Firestore сам держит офлайн-очередь: запись сделана без сети — сохранится
+// на устройстве и улетит в облако, когда интернет появится.
 "use strict";
 
-const db = supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+import { initializeApp } from "https://www.gstatic.com/firebasejs/13.4.0/firebase-app.js";
+import {
+  getAuth,
+  onAuthStateChanged,
+  signInWithEmailAndPassword,
+  createUserWithEmailAndPassword,
+} from "https://www.gstatic.com/firebasejs/13.4.0/firebase-auth.js";
+import {
+  initializeFirestore,
+  persistentLocalCache,
+  persistentMultipleTabManager,
+  collection,
+  doc,
+  query,
+  where,
+  getDocs,
+  setDoc,
+} from "https://www.gstatic.com/firebasejs/13.4.0/firebase-firestore.js";
 
 // ——— Элементы ———
 const authScreen = document.getElementById("auth-screen");
@@ -51,6 +69,17 @@ function uuid() {
     : "xxxx-xxxx-xxxx".replace(/x/g, () =>
         Math.floor(Math.random() * 16).toString(16));
 }
+
+// ============================================================
+// Firebase: приложение, вход, база
+// ============================================================
+const app = initializeApp(FIREBASE_CONFIG);
+const auth = getAuth(app);
+// Постоянный офлайн-кэш Firestore: записи доступны и пишутся без сети,
+// при нескольких открытых вкладках не конфликтуют
+const fdb = initializeFirestore(app, {
+  localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() }),
+});
 
 // ============================================================
 // Локальное хранилище IndexedDB
@@ -107,7 +136,7 @@ function idbMarkSynced(ids) {
 }
 
 // ============================================================
-// Синхронизация: телефон → Supabase → телефон
+// Синхронизация: телефон → Firestore → телефон
 // ============================================================
 let syncing = false;
 
@@ -116,37 +145,45 @@ async function syncNow() {
   syncing = true;
   setSyncBadge("Синхронизация…");
 
+  let failed = 0;
   try {
-    // Вверх: не отправленные записи → на сервер (upsert — вставка
-    // без дублей по id)
+    // Вверх: не отправленные записи → в облако по одной (идентификатор
+    // записи — её id, повторная отправка не создаёт дублей). Если
+    // какая-то не ушла — не блокируем остальные и спуск ниже.
     const pending = (await idbAll()).filter(r => !r.synced);
-    if (pending.length) {
-      const { error } = await db
-        .from("entries")
-        .upsert(pending.map(r => ({
-          id: r.id, user_id: r.user_id,
-          content: r.content, created_at: r.created_at,
-        })), { onConflict: "id" });
-      if (error) throw error;
-      await idbMarkSynced(pending.map(r => r.id));
+    for (const r of pending) {
+      try {
+        await setDoc(doc(fdb, "entries", r.id), {
+          id: r.id,
+          user_id: r.user_id,
+          content: r.content,
+          created_at: r.created_at,
+        });
+        await idbMarkSynced([r.id]);
+      } catch {
+        failed++;
+      }
     }
 
-    // Вниз: записи с сервера, которых ещё нет на телефоне
-    const { data, error } = await db
-      .from("entries")
-      .select("id, user_id, content, created_at")
-      .eq("user_id", currentUserId)
-      .order("created_at", { ascending: false });
-    if (error) throw error;
-
-    const known = new Set((await idbAll()).map(r => r.id));
-    const fresh = data.filter(r => !known.has(r.id));
+    // Вниз: записи из облака по этому пользователю. Локальную копию
+    // обновляем, если её нет или у неё остался старый номер владельца
+    // (переезд с прошлой базы). Сортируем сами, чтобы не требовать
+    // у базы составной индекс.
+    const snap = await getDocs(query(
+      collection(fdb, "entries"),
+      where("user_id", "==", currentUserId),
+    ));
+    const localMap = new Map((await idbAll()).map(r => [r.id, r]));
+    const fresh = snap.docs.map(d => d.data()).filter(r => {
+      const l = localMap.get(r.id);
+      return !l || l.user_id !== currentUserId;
+    });
     for (const r of fresh) await idbPut({ ...r, synced: 1 });
 
     if (fresh.length) renderLocal();
-    setSyncBadge(null);
+    setSyncBadge(failed ? "Некоторые записи не отправились — повторим позже" : null);
   } catch {
-    // Нет сети или сервер недоступен — записи не потерялись,
+    // Нет сети или облако недоступно — записи не потерялись,
     // повторим при следующем сохранении/подключении
     setSyncBadge("Не отправлено — повторим при подключении");
   } finally {
@@ -179,58 +216,52 @@ navBtns.forEach(btn =>
 // ============================================================
 authForm.addEventListener("submit", async (e) => {
   e.preventDefault();
+  const email = authEmail.value.trim();
   authError.hidden = true;
   authSubmit.disabled = true;
   authSubmit.textContent = "Входим…";
 
-  const { error } = await db.auth.signInWithPassword({
-    email: authEmail.value.trim(),
-    password: authPass.value,
-  });
+  try {
+    await signInWithEmailAndPassword(auth, email, authPass.value);
+  } catch (err) {
+    const code = (err && err.code) || "";
 
-  authSubmit.disabled = false;
-  authSubmit.textContent = "Войти";
-
-  if (error) {
-    const msg = error.message.toLowerCase();
-
-    // Если аккаунта ещё нет — создаём при первом входе
-    if (msg.includes("invalid login")) {
-      const { error: signUpError } = await db.auth.signUp({
-        email: authEmail.value.trim(),
-        password: authPass.value,
-      });
-      if (!signUpError) { afterAuth(); return; }
-
-      const s = signUpError.message.toLowerCase();
-      if (s.includes("already registered")) {
-        authError.textContent = "Аккаунт с таким e-mail уже есть, но пароль не подходит. Введите пароль, который вы задавали при первом входе (минимум 6 символов).";
-      } else if (s.includes("rate limit") || s.includes("attempt")) {
-        authError.textContent = "Слишком много попыток. Подождите пару минут и попробуйте снова.";
-      } else {
-        authError.textContent = signUpError.message;
+    // Аккаунта ещё нет — создаём при первом входе
+    if (code === "auth/invalid-credential" || code === "auth/user-not-found") {
+      try {
+        await createUserWithEmailAndPassword(auth, email, authPass.value);
+      } catch (e2) {
+        const c2 = (e2 && e2.code) || "";
+        if (c2 === "auth/email-already-in-use") {
+          authError.textContent = "Аккаунт с таким e-mail уже есть, но пароль не подходит. Введите пароль, который вы задавали при первом входе (минимум 6 символов).";
+        } else if (c2 === "auth/weak-password") {
+          authError.textContent = "Пароль слишком короткий — нужно минимум 6 символов.";
+        } else if (c2 === "auth/network-request-failed") {
+          authError.textContent = "Нет связи с сервером. Для первого входа нужен интернет — приложению надо зарегистрировать вас. Потом будет работать и без сети.";
+        } else {
+          authError.textContent = e2.message;
+        }
+        authError.hidden = false;
       }
-    } else if (msg.includes("not confirmed")) {
-      authError.textContent = "E-mail ещё не подтверждён. Откройте письмо от Supabase («Confirm signup» — проверьте и папку Спам) и перейдите по ссылке, затем войдите снова.";
-    } else if (msg.includes("rate limit") || msg.includes("attempt")) {
+    } else if (code === "auth/too-many-requests") {
       authError.textContent = "Слишком много попыток входа. Подождите пару минут и попробуйте снова.";
-    } else if (msg.includes("fetch") || msg.includes("network")) {
+    } else if (code === "auth/network-request-failed") {
       authError.textContent = "Нет связи с сервером. Для первого входа нужен интернет — приложению надо зарегистрировать вас. Потом будет работать и без сети.";
     } else {
-      authError.textContent = error.message;
+      authError.textContent = err.message;
+      authError.hidden = false;
     }
-    authError.hidden = false;
-    return;
+  } finally {
+    authSubmit.disabled = false;
+    authSubmit.textContent = "Войти";
   }
-  afterAuth();
 });
 
-async function afterAuth() {
+async function afterAuth(user) {
+  currentUserId = user.uid;
   authPass.value = "";
   // Сессия хранится локально в телефоне — сервер для этого не нужен,
   // поэтому приложение открывается даже при плохой связи
-  const { data } = await db.auth.getSession();
-  currentUserId = data.session ? data.session.user.id : null;
   authScreen.hidden = true;
   appScreen.hidden = false;
   allEntries = [];
@@ -240,9 +271,9 @@ async function afterAuth() {
 }
 
 async function signOutNow() {
-  await db.auth.signOut();
-  appScreen.hidden = true;
+  await auth.signOut();
   authScreen.hidden = false;
+  appScreen.hidden = true;
 }
 
 // ============================================================
@@ -282,7 +313,7 @@ saveBtn.addEventListener("click", async () => {
 
   renderLocal();
 
-  // Отправка на сервер — в фоне, не мешая продолжать писать
+  // Отправка в облако — в фоне, не мешая продолжать писать
   syncNow();
 });
 
@@ -347,7 +378,7 @@ function renderList() {
   } else if (query && allEntries.length) {
     listEmpty.textContent = "Ничего не найдено по этому слову.";
   } else if (!allEntries.length && !navigator.onLine) {
-    listEmpty.textContent = "Офлайн и на телефоне пока нет записей.\nПодключитесь к сети — подтянем с сервера.";
+    listEmpty.textContent = "Офлайн и на телефоне пока нет записей.\nПодключитесь к сети — подтянем из облака.";
   } else {
     listEmpty.textContent = "Пока нет записей.\nПервая — самая близкая ✍️";
   }
@@ -434,20 +465,18 @@ exportBtn.addEventListener("click", async () => {
   updateCounter();
   setSyncBadge(navigator.onLine ? null : "Офлайн — записи сохраняются на телефоне");
 
-  if (SUPABASE_URL.includes("ВАШ-ПРОЕКТ")) {
-    authError.textContent = "Заполните config.js (URL и ключ Supabase) — см. README.";
-    authError.hidden = false;
-  }
-
   await idbOpen();
 
-  const { data } = await db.auth.getSession();
-  if (data.session) afterAuth();
-  else authScreen.hidden = false;
-
-  // Реакция на вход/выход (в т.ч. в другой вкладке)
-  db.auth.onAuthStateChange((event) => {
-    if (event === "SIGNED_OUT") signOutNow();
+  // onAuthStateChanged срабатывает сразу при загрузке: с кэшированной
+  // сессией (в т.ч. офлайн) — сразу открываем приложение, без неё — вход
+  onAuthStateChanged(auth, (user) => {
+    if (user) {
+      if (currentUserId !== user.uid) afterAuth(user);
+    } else {
+      currentUserId = null;
+      authScreen.hidden = false;
+      appScreen.hidden = true;
+    }
   });
 
   // Регистрация service worker — без неё офлайн-кэш не работает

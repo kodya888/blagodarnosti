@@ -1,8 +1,13 @@
 // ============================================================
-// НАСТРОЙКА SUPABASE
-// 1. Создайте проект на https://supabase.com (бесплатно)
-// 2. Project Settings → API → скопируйте URL и anon-ключ ниже.
-// 3. SQL для таблицы — в файле schema.sql.
+// НАСТРОЙКА FIREBASE (облачная база Firestore)
+// Значения из консоли Firebase: шестерёнка → Настройки проекта → Общие.
+// apiKey — публичный идентификатор проекта, не секрет.
 // ============================================================
-const SUPABASE_URL = "https://hkffzweotllxlivdqwdp.supabase.co";
-const SUPABASE_ANON_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImhrZmZ6d2VvdGxseGxpdmRxd2RwIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODgyMDMwMTUsImV4cCI6MjEwMzc3OTAxNX0.3ZNr4vYwdgd9YjtaCCSWlXL9K4xbFs_1h3zcTt6rNnA";
+const FIREBASE_CONFIG = {
+  apiKey: "AIzaSyAodP4KYRM9zFzRzrMiaL7tv2rMgopTxyI",
+  authDomain: "blagodarnosti.firebaseapp.com",
+  projectId: "blagodarnosti",
+  storageBucket: "blagodarnosti.firebasestorage.app",
+  messagingSenderId: "932244246153",
+  appId: "1:932244246153:web:3bb0cf64ab17e214750058",
+};

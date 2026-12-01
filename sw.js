@@ -1,16 +1,19 @@
 // Service Worker: офлайн-кэш оболочки приложения
 // Стратегия «сначала кэш»: приложение открывается мгновенно даже при плохой
 // связи, свежие версии файлов докачиваются в фоне.
-const CACHE = "blagodarnosti-v6";
+const CACHE = "blagodarnosti-v7";
 const SHELL = [
   "./",
   "./index.html",
   "./styles.css",
   "./app.js",
   "./config.js",
-  "./vendor/supabase.js",
   "./manifest.webmanifest",
   "./icons/icon.svg",
+  // Скрипты Firebase (вход + база) — тоже в офлайн-кэше
+  "https://www.gstatic.com/firebasejs/13.4.0/firebase-app.js",
+  "https://www.gstatic.com/firebasejs/13.4.0/firebase-auth.js",
+  "https://www.gstatic.com/firebasejs/13.4.0/firebase-firestore.js",
 ];
 
 self.addEventListener("install", (e) => {
@@ -30,9 +33,9 @@ self.addEventListener("activate", (e) => {
 self.addEventListener("fetch", (e) => {
   if (e.request.method !== "GET" || !e.request.url.startsWith("http")) return;
 
-  // Данные (записи) с сервера Supabase — только через сеть, без кэша:
+  // Данные и токены облачных сервисов — только через сеть, без кэша:
   // устаревший список хуже ошибки загрузки.
-  if (e.request.url.includes(".supabase.")) return;
+  if (e.request.url.includes("googleapis.com")) return;
 
   e.respondWith(
     (async () => {
