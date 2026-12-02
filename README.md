@@ -65,7 +65,6 @@ python -m http.server 8000
 | `sw.js` | Сервис-воркер: офлайн-загрузка оболочки (кэш v7) |
 | `manifest.webmanifest` | Метаданные PWA, иконки |
 | `icons/` | Иконки приложения |
-| `schema.sql` | (устарело) SQL-таблица для Supabase — до переезда на Firebase |
 
 ## Безопасность
 
